@@ -1646,6 +1646,9 @@
     <div class="auth-logo">CRAFT<span>_</span>LOG</div>
     <div class="auth-sub">Sorare Craft Tracker</div>
 
+    <!-- Hinweis nach abgelaufener Sitzung (sessionExpired) -->
+    <div id="auth-notice" role="status" style="display:none;margin:0 0 16px;padding:10px 12px;border:1px solid rgba(255,90,110,.45);background:rgba(255,90,110,.08);border-radius:8px;font-size:12px;line-height:1.5;color:var(--text);font-family:'IBM Plex Mono',monospace"></div>
+
     <!-- Login with Sorare -->
     <button class="btn-sorare-login" onclick="loginWithSorare()">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" style="flex-shrink:0">
@@ -2239,6 +2242,8 @@
     const sorareU = localStorage.getItem('sorare_user');
     const displayName = sorareU ? JSON.parse(sorareU).nickname || currentUser.email.split('@')[0] : currentUser.email.split('@sorare')[0];
     document.getElementById('user-email-display').textContent = displayName;
+    showAuthNotice('');
+    scheduleRefresh();
     loadAndRender();
   }
 
@@ -2303,6 +2308,7 @@
   }
 
   async function dbInsert(craft) {
+    await ensureFreshToken();   // sonst geht ein Craft nach 1 Std. mit 401 verloren
     const res = await fetch(`${SUPABASE_URL}/rest/v1/crafts`, {
       method: 'POST',
       headers: authHeaders(),
@@ -2322,6 +2328,7 @@
   }
 
   async function dbDelete(id) {
+    await ensureFreshToken();
     const res = await fetch(`${SUPABASE_URL}/rest/v1/crafts?id=eq.${id}`, {
       method: 'DELETE',
       headers: authHeaders(),
@@ -2352,6 +2359,8 @@
 
   async function loadAndRender() {
     showToast('⟳ Lade Daten...');
+    await ensureFreshToken();
+    if (!accessToken) return;   // Erneuerung abgelehnt → sessionExpired() hat schon zum Login geführt
     try {
       [crafts, allCrafts] = await Promise.all([dbLoadOwn(), dbLoadAll()]);
       render();
@@ -2497,26 +2506,99 @@
   let acPool = null;
   let acIndex = -1;
 
-  // Supabase-Session erneuern. Der Token läuft nach 1 Std. ab; bisher wurde er
-  // NUR beim Seitenstart erneuert → mitten in der Sitzung lieferte get-pool 401
-  // und der Pool blieb (still) leer. Wird jetzt bei 401 aufgerufen.
-  async function refreshSession() {
+  // ── Sitzung (BUG-015 "stilles Ausloggen") ─────────────────────────────────
+  // Jonas 11.12.: "Wir werden automatisch ausgeloggt, wenn unser Token abläuft,
+  // bekommen dafür aber keine Info und landen nicht wieder beim Login-Screen."
+  // Ursache: Der Supabase-Token lebt 1 Std. Erneuert wurde nur beim Seitenstart
+  // (und für den Pool bei 401). Danach scheiterte jede Abfrage still, die App
+  // blieb sichtbar, und doLogout() - das zum Login zurückführt - rief niemand auf.
+  // Jetzt: rechtzeitig vor Ablauf erneuern; lehnt Supabase die Erneuerung ab,
+  // sauber abmelden und auf dem Login-Screen sagen, warum.
+
+  function tokenExpMs(tok) {
+    try {
+      const p = tok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(atob(p)).exp * 1000;
+    } catch (e) { return 0; }
+  }
+
+  // Liefert 'ok' | 'dead' (Supabase lehnt ab → Sitzung wirklich tot) | 'transient'
+  // (Netzwerk/Serverfehler → NICHT abmelden, später erneut versuchen).
+  async function doRefresh() {
     const savedRefresh = localStorage.getItem('sb_refresh') || sessionStorage.getItem('sb_refresh');
-    if (!savedRefresh) return false;
+    if (!savedRefresh) return 'dead';
     try {
       const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY },
         body: JSON.stringify({ refresh_token: savedRefresh }),
       });
+      if (res.status === 400 || res.status === 401 || res.status === 403) return 'dead';
+      if (!res.ok) return 'transient';
       const data = await res.json();
-      if (!data.access_token) return false;
+      if (!data.access_token) return 'dead';
       accessToken = data.access_token;
       const store = localStorage.getItem('sb_refresh') ? localStorage : sessionStorage;
       store.setItem('sb_token', data.access_token);
       if (data.refresh_token) store.setItem('sb_refresh', data.refresh_token);
-      return true;
-    } catch (e) { return false; }
+      if (data.user) { currentUser = data.user; store.setItem('sb_user', JSON.stringify(data.user)); }
+      scheduleRefresh();
+      return 'ok';
+    } catch (e) { return 'transient'; }
+  }
+
+  // Nur EINE Erneuerung gleichzeitig: Supabase rotiert Refresh-Tokens - zwei
+  // parallele Anfragen mit demselben Token können sich gegenseitig abmelden.
+  let refreshInflight = null;
+  function refreshSession() {
+    if (!refreshInflight) {
+      refreshInflight = doRefresh().then(r => {
+        refreshInflight = null;
+        if (r === 'dead') sessionExpired();
+        return r === 'ok';
+      });
+    }
+    return refreshInflight;
+  }
+
+  // Vor wichtigen Aktionen aufrufen: erneuert, wenn der Token (fast) abgelaufen ist.
+  async function ensureFreshToken() {
+    if (!accessToken) return false;
+    if (tokenExpMs(accessToken) - Date.now() > 60000) return true;
+    return refreshSession();
+  }
+
+  // Erneuerung 2 Min. vor Ablauf einplanen.
+  let refreshTimer = null;
+  function scheduleRefresh() {
+    clearTimeout(refreshTimer);
+    if (!accessToken) return;
+    const ms = tokenExpMs(accessToken) - Date.now() - 120000;
+    refreshTimer = setTimeout(() => { if (accessToken) refreshSession(); }, Math.max(ms, 5000));
+  }
+
+  // Timer laufen im Ruhezustand/Standby nicht zuverlässig weiter. Deshalb
+  // zusätzlich beim Zurückkehren in den Tab und einmal pro Minute prüfen
+  // (nur ein JWT-Blick, Netzwerk nur wenn wirklich fällig).
+  function checkTokenSoon() {
+    if (accessToken && tokenExpMs(accessToken) - Date.now() < 120000) refreshSession();
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkTokenSoon(); });
+  setInterval(checkTokenSoon, 60000);
+
+  // Sitzung endgültig ungültig: abmelden, Login-Screen zeigen und sagen warum.
+  function sessionExpired() {
+    const wasIn = !!accessToken || document.getElementById('main-app').style.display === 'block';
+    clearTimeout(refreshTimer);
+    doLogout();
+    if (wasIn) showAuthNotice(t('sessionExpired'));
+  }
+
+  function showAuthNotice(msg) {
+    const el = document.getElementById('auth-notice');
+    if (!el) return;
+    el.textContent = msg;
+    el.style.display = msg ? 'block' : 'none';
   }
 
   // Lädt den Pool. Gibt true/false zurück, damit Aufrufer dem Nutzer
@@ -3725,6 +3807,7 @@
       rememberMe: 'Angemeldet bleiben', minPassword: 'mind. 6 Zeichen',
       noCrafts: 'Noch keine Crafts.', addFirst: 'Füge deinen ersten Craft oben hinzu.',
       global: '🌍 Global', mine: '👤 Meine',
+      sessionExpired: 'Deine Sitzung ist abgelaufen. Bitte melde dich erneut an.',
     },
     en: {
       dashboard: 'Dashboard', subtitle: 'Sorare Card Craft Tracker',
@@ -3748,6 +3831,7 @@
       rememberMe: 'Remember me', minPassword: 'min. 6 characters',
       noCrafts: 'No crafts yet.', addFirst: 'Add your first craft above.',
       global: '🌍 Global', mine: '👤 Mine',
+      sessionExpired: 'Your session has expired. Please sign in again.',
     },
     es: {
       dashboard: 'Panel', subtitle: 'Rastreador de Crafts de Sorare',
@@ -3771,6 +3855,7 @@
       rememberMe: 'Recordarme', minPassword: 'mín. 6 caracteres',
       noCrafts: 'Sin crafts aún.', addFirst: 'Añade tu primer craft arriba.',
       global: '🌍 Global', mine: '👤 Mío',
+      sessionExpired: 'Tu sesión ha caducado. Inicia sesión de nuevo.',
     },
     fr: {
       dashboard: 'Tableau de bord', subtitle: 'Suivi de Crafts Sorare',
@@ -3794,6 +3879,7 @@
       rememberMe: 'Rester connecté', minPassword: 'min. 6 caractères',
       noCrafts: 'Pas encore de crafts.', addFirst: 'Ajoutez votre premier craft ci-dessus.',
       global: '🌍 Global', mine: '👤 Moi',
+      sessionExpired: 'Votre session a expiré. Veuillez vous reconnecter.',
     },
   };
 
@@ -4062,6 +4148,7 @@
         const sorareU = localStorage.getItem('sorare_user');
         const displayName = sorareU ? JSON.parse(sorareU).nickname || currentUser.email.split('@')[0] : currentUser.email.split('@sorare')[0];
         document.getElementById('user-email-display').textContent = displayName;
+        scheduleRefresh();
         loadAndRender();
       } else if (savedRefresh) {
         // Try refresh token
@@ -4070,7 +4157,7 @@
           headers: { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY },
           body: JSON.stringify({ refresh_token: savedRefresh }),
         });
-        const refreshData = await refreshRes.json();
+        const refreshData = await refreshRes.json().catch(() => ({}));
 
         if (refreshData.access_token) {
           // Save new tokens
@@ -4084,8 +4171,19 @@
           const sorareU = localStorage.getItem('sorare_user');
           const displayName = sorareU ? JSON.parse(sorareU).nickname || currentUser.email.split('@')[0] : currentUser.email.split('@sorare')[0];
           document.getElementById('user-email-display').textContent = displayName;
+          scheduleRefresh();
           loadAndRender();
+        } else if (refreshRes.status === 400 || refreshRes.status === 401 || refreshRes.status === 403) {
+          // Supabase lehnt die Erneuerung ab: veraltete Sitzung räumen und sagen warum.
+          // (Bei Netzwerk-/Serverfehlern NICHT abmelden - dann bleibt der Login-Screen
+          // einfach stehen und der nächste Besuch versucht es erneut.)
+          doLogout();
+          showAuthNotice(t('sessionExpired'));
         }
+      } else {
+        // Token ungültig und kein Refresh-Token vorhanden
+        doLogout();
+        showAuthNotice(t('sessionExpired'));
       }
     }
   })();
