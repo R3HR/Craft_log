@@ -2690,7 +2690,7 @@
       const pv = p.fmv ?? (p.floorPrice?.avgData?.eur ? parseFloat(p.floorPrice.avgData.eur) : null);
       const price = pv != null ? `€${pv.toFixed(2)}` : '';
       return `<div class="ac-item" data-idx="${i}" onmousedown="acSelect(${i})">
-        <img class="ac-img" src="${p.pictureUrl || ''}" onerror="this.style.display='none'">
+        <img class="ac-img" src="${safeImg(p.pictureUrl)}" onerror="this.style.display='none'">
         <div>
           <div class="ac-name">${escHtml(p.playerName)}</div>
           <div class="ac-sub">${escHtml(p.teamName || '')}</div>
@@ -3088,7 +3088,7 @@
           <td class="date-cell">${essence.toLocaleString()}</td>
           <td class="${delta >= 0 ? 'profit-cell' : 'loss-cell'}">${delta >= 0 ? '+' : ''}${fmt(delta)}</td>
           <td class="date-cell">${fmtDate(c.date)}</td>
-          <td>${c.userId === currentUser?.id ? `<button class="btn-del" onclick="deleteCraft(${c.id})" title="Delete">✕</button>` : ''}</td>
+          <td>${c.userId === currentUser?.id ? `<button class="btn-del" onclick="deleteCraft(${escHtml(JSON.stringify(c.id))})" title="Delete">✕</button>` : ''}</td>
         `;
         tbody.appendChild(tr);
       });
@@ -3097,8 +3097,21 @@
     renderChart();
   }
 
-  function escHtml(str) {
-    return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  // Maskiert für HTML-Inhalt UND -Attribute. SEC-007: Vorher fehlten " und ',
+  // dadurch konnte ein Wert aus einem Attribut wie src="..." ausbrechen und Code
+  // ausführen - und weil die Login-Tokens im localStorage liegen, hieße das
+  // Kontoübernahme. (Früher doppelt definiert; dies ist jetzt die einzige Fassung.)
+  function escHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // Bild-URLs nur übernehmen, wenn sie mit https:// beginnen (schließt
+  // javascript:- und data:-Tricks aus), und dann maskiert.
+  function safeImg(u) {
+    const s = String(u || '');
+    return /^https:\/\//i.test(s) ? escHtml(s) : '';
   }
 
   // ── Chart — own crafts ────────────────────────────────────────────────────
@@ -3367,8 +3380,8 @@
       const team   = fmvD?.team_name || '';
       return `<div class="pf-card">
         <div class="pf-img-wrap">
-          <img class="pf-img" src="${escHtml(c.pictureUrl||'')}" onerror="this.style.display='none'" alt="">
-          <span class="pf-rarity ${rarity}">${rlabel}</span>
+          <img class="pf-img" src="${safeImg(c.pictureUrl)}" onerror="this.style.display='none'" alt="">
+          <span class="pf-rarity ${escHtml(rarity)}">${rlabel}</span>
         </div>
         <div class="pf-info">
           <div class="pf-name">${escHtml(name)}</div>
@@ -3408,9 +3421,7 @@
       `${sr.length} <span style="color:var(--muted);font-size:0.75em">/ €${srValue.toFixed(0)}</span>`;
   }
 
-  function escHtml(s) {
-    return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  }
+  // escHtml: siehe oben (eine Fassung, SEC-007)
   let chPoolData   = null;
   let chCardCount  = 10;
   let chLeagues    = [];
@@ -3581,10 +3592,10 @@
 
     const sel = (v, cur) => v === cur ? ' selected' : '';
     const leagueOpts = [`<option value=""${sel('', preLeag)}>All Leagues</option>`,
-      ...chLeagues.map(([slug, name]) => `<option value="${slug}"${sel(slug, preLeag)}>${name}</option>`)
+      ...chLeagues.map(([slug, name]) => `<option value="${escHtml(slug)}"${sel(slug, preLeag)}>${escHtml(name)}</option>`)
     ].join('');
     const nationOpts = [`<option value=""${sel('', preNat)}>All Nationalities</option>`,
-      ...chNations.map(([code, name]) => `<option value="${code}"${sel(code, preNat)}>${name}</option>`)
+      ...chNations.map(([code, name]) => `<option value="${escHtml(code)}"${sel(code, preNat)}>${escHtml(name)}</option>`)
     ].join('');
 
     const tierBadge = pc?.quality
@@ -3738,7 +3749,7 @@
       const stars = price > 100 ? '★★★★★' : price > 50 ? '★★★★' : price > 20 ? '★★★' : price > 5 ? '★★' : '★';
       return `
         <div class="ch-player-row">
-          <img class="ch-player-img" src="${p.pictureUrl || ''}" alt="" onerror="this.style.display='none'">
+          <img class="ch-player-img" src="${safeImg(p.pictureUrl)}" alt="" onerror="this.style.display='none'">
           <div class="ch-player-info">
             <div class="ch-player-name">${escHtml(p.playerName)}</div>
             <div class="ch-player-price">€${price.toFixed(2)}</div>
