@@ -2361,6 +2361,7 @@
     showToast('⟳ Lade Daten...');
     await ensureFreshToken();
     if (!accessToken) return;   // Erneuerung abgelehnt → sessionExpired() hat schon zum Login geführt
+    checkSorareSoon();          // Sorare-Token ist ein zweiter, eigener Token (BUG-016)
     try {
       [crafts, allCrafts] = await Promise.all([dbLoadOwn(), dbLoadAll()]);
       render();
@@ -2582,16 +2583,103 @@
   // (nur ein JWT-Blick, Netzwerk nur wenn wirklich fällig).
   function checkTokenSoon() {
     if (accessToken && tokenExpMs(accessToken) - Date.now() < 120000) refreshSession();
+    checkSorareSoon();
   }
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkTokenSoon(); });
   setInterval(checkTokenSoon, 60000);
 
   // Sitzung endgültig ungültig: abmelden, Login-Screen zeigen und sagen warum.
-  function sessionExpired() {
+  function sessionExpired(msgKey = 'sessionExpired') {
     const wasIn = !!accessToken || document.getElementById('main-app').style.display === 'block';
     clearTimeout(refreshTimer);
     doLogout();
-    if (wasIn) showAuthNotice(t('sessionExpired'));
+    if (wasIn) showAuthNotice(t(msgKey));
+  }
+
+  // ── Sorare-Verbindung (BUG-016) ───────────────────────────────────────────
+  // Neben der Supabase-Sitzung gibt es einen ZWEITEN Token: den von Sorare, für
+  // die Craft-Importe. Er läuft unabhängig ab. Früher wurde er nie erneuert: man
+  // blieb eingeloggt, aber jeder Import scheiterte, ohne Aufforderung zum Login.
+  // Jetzt: still erneuern; lehnt Sorare das ab, abmelden und sagen warum.
+  function sorareGet(key) {
+    const v = localStorage.getItem(key) || sessionStorage.getItem(key);
+    return v && v !== 'undefined' && v !== 'null' ? v : null;
+  }
+
+  async function sorarePost(body) {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/sorare-oauth`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  }
+
+  // 'ok' | 'dead' (Sorare lehnt ab) | 'transient' (Netz/Server → nicht abmelden)
+  async function doSorareRefresh(oldToken) {
+    const current = sorareGet('sorare_access_token');
+    if (current && current !== oldToken) return 'ok';   // anderer Tab war schneller
+    const refresh = sorareGet('sorare_refresh_token');
+    if (!refresh) return 'dead';
+    try {
+      const data = await sorarePost({ action: 'refresh', refresh_token: refresh });
+      if (data?.access_token) {
+        const store = localStorage.getItem('sorare_access_token') ? localStorage : sessionStorage;
+        store.setItem('sorare_access_token', data.access_token);
+        if (data.refresh_token) store.setItem('sorare_refresh_token', data.refresh_token);
+        return 'ok';
+      }
+      // Die Function meldet jeden Fehler als 500 → am OAuth-Text unterscheiden
+      return /grant is invalid|invalid_grant/i.test(data?.error || '') ? 'dead' : 'transient';
+    } catch (e) { return 'transient'; }
+  }
+
+  // Nur EINE Erneuerung gleichzeitig, auch über mehrere Tabs hinweg: Ein bereits
+  // eingelöster Refresh-Token würde sonst den zweiten Tab grundlos abmelden.
+  let sorareInflight = null;
+  function refreshSorare() {
+    if (!sorareInflight) {
+      const old = sorareGet('sorare_access_token');
+      const run = () => doSorareRefresh(old);
+      sorareInflight = (navigator.locks ? navigator.locks.request('craftlog-sorare-refresh', run) : run())
+        .then(r => {
+          sorareInflight = null;
+          if (r === 'dead') sessionExpired('sorareExpired');
+          return r;
+        });
+    }
+    return sorareInflight;
+  }
+
+  function checkSorareSoon() {
+    const tok = sorareGet('sorare_access_token');
+    const exp = tok ? tokenExpMs(tok) : 0;              // 0 = Ablauf nicht lesbar
+    if (accessToken && exp && exp - Date.now() < 120000) refreshSorare();
+  }
+
+  // Sorare-Abfrage mit gültigem Token. null = abgemeldet (Hinweis steht schon da).
+  async function sorareCall(action) {
+    if (!sorareGet('sorare_access_token')) {
+      // Sorare-Konto ohne Sorare-Token: nur ein neuer Login hilft. Reine
+      // E-Mail-Konten waren nie verbunden und bleiben eingeloggt.
+      if ((currentUser?.email || '').endsWith('@sorare.craftlog.pro')) { sessionExpired('sorareExpired'); return null; }
+      return { notConnected: true };
+    }
+    const exp = tokenExpMs(sorareGet('sorare_access_token'));
+    if (exp && exp - Date.now() < 60000 && await refreshSorare() === 'dead') return null;
+
+    const ask = () => sorarePost({ action, access_token: sorareGet('sorare_access_token') });
+    const denied = (d) => /^unauthorized/i.test(d?.error || '');
+    let data = await ask();
+    if (denied(data)) {
+      const r = await refreshSorare();
+      if (r === 'dead') return null;
+      if (r === 'ok') {
+        data = await ask();
+        if (denied(data)) { sessionExpired('sorareExpired'); return null; }
+      }
+    }
+    return data;
   }
 
   function showAuthNotice(msg) {
@@ -2777,7 +2865,6 @@
   // ist noch keine Karte gewählt, und direkt nach der Wahl ist der Pull weg.
   // Stattdessen die fertige Karte aus der Sammlung (transferType SHARDS).
   async function importCurrentCraft() {
-    const token = localStorage.getItem('sorare_access_token') || sessionStorage.getItem('sorare_access_token');
     const btn   = document.getElementById('btn-import-craft');
     const hint  = document.getElementById('import-hint');
 
@@ -2787,23 +2874,15 @@
       hint.style.display = txt ? 'block' : 'none';
     };
 
-    if (!token) {
-      setHint('Dafür musst du oben mit Sorare angemeldet sein.', false);
-      return;
-    }
-
     const label = btn.textContent;
     btn.disabled = true;
     btn.textContent = '⟳ Lade Craft…';
     setHint('', false);
 
     try {
-      const res = await fetch(`${SUPABASE_URL}/functions/v1/sorare-oauth`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY },
-        body: JSON.stringify({ action: 'recent_crafts', access_token: token }),
-      });
-      const data = await res.json();
+      const data = await sorareCall('recent_crafts');
+      if (!data) return;   // Sorare-Verbindung abgelaufen → Login-Screen mit Hinweis
+      if (data.notConnected) { setHint('Dafür musst du dich mit Sorare anmelden.', false); return; }
 
       if (data?.error) { setHint('Sorare-Abfrage fehlgeschlagen: ' + data.error, false); return; }
 
@@ -3624,7 +3703,6 @@
   // Nutzt cardPull — der existiert GENAU solange der Craft offen ist, also
   // genau dann, wenn man den Helper benutzt. (Für fertige Crafts: recent_crafts.)
   async function chImportPull() {
-    const token = localStorage.getItem('sorare_access_token') || sessionStorage.getItem('sorare_access_token');
     const btn   = document.getElementById('btn-ch-import');
     const hint  = document.getElementById('ch-import-hint');
     const setHint = (txt, ok) => {
@@ -3633,18 +3711,13 @@
       hint.style.display = txt ? 'block' : 'none';
     };
 
-    if (!token) { setHint('Dafür musst du mit Sorare angemeldet sein.', false); return; }
-
     const label = btn.textContent;
     btn.disabled = true; btn.textContent = '⟳ Lade Craft…'; setHint('', false);
 
     try {
-      const res = await fetch(`${SUPABASE_URL}/functions/v1/sorare-oauth`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'apikey': SUPABASE_KEY, 'Authorization': 'Bearer ' + SUPABASE_KEY },
-        body: JSON.stringify({ action: 'card_pull', access_token: token }),
-      });
-      const data = await res.json();
+      const data = await sorareCall('card_pull');
+      if (!data) return;   // Sorare-Verbindung abgelaufen → Login-Screen mit Hinweis
+      if (data.notConnected) { setHint('Dafür musst du dich mit Sorare anmelden.', false); return; }
       if (data?.error) { setHint('Sorare-Abfrage fehlgeschlagen: ' + data.error, false); return; }
 
       // DIAGNOSE: vollständige Antwort in der Browser-Konsole ausgeben (F12),
@@ -3819,6 +3892,7 @@
       noCrafts: 'Noch keine Crafts.', addFirst: 'Füge deinen ersten Craft oben hinzu.',
       global: '🌍 Global', mine: '👤 Meine',
       sessionExpired: 'Deine Sitzung ist abgelaufen. Bitte melde dich erneut an.',
+      sorareExpired: 'Deine Verbindung zu Sorare ist abgelaufen. Bitte melde dich erneut mit Sorare an.',
     },
     en: {
       dashboard: 'Dashboard', subtitle: 'Sorare Card Craft Tracker',
@@ -3843,6 +3917,7 @@
       noCrafts: 'No crafts yet.', addFirst: 'Add your first craft above.',
       global: '🌍 Global', mine: '👤 Mine',
       sessionExpired: 'Your session has expired. Please sign in again.',
+      sorareExpired: 'Your Sorare connection has expired. Please log in with Sorare again.',
     },
     es: {
       dashboard: 'Panel', subtitle: 'Rastreador de Crafts de Sorare',
@@ -3867,6 +3942,7 @@
       noCrafts: 'Sin crafts aún.', addFirst: 'Añade tu primer craft arriba.',
       global: '🌍 Global', mine: '👤 Mío',
       sessionExpired: 'Tu sesión ha caducado. Inicia sesión de nuevo.',
+      sorareExpired: 'Tu conexión con Sorare ha caducado. Inicia sesión de nuevo con Sorare.',
     },
     fr: {
       dashboard: 'Tableau de bord', subtitle: 'Suivi de Crafts Sorare',
@@ -3891,6 +3967,7 @@
       noCrafts: 'Pas encore de crafts.', addFirst: 'Ajoutez votre premier craft ci-dessus.',
       global: '🌍 Global', mine: '👤 Moi',
       sessionExpired: 'Votre session a expiré. Veuillez vous reconnecter.',
+      sorareExpired: 'Votre connexion à Sorare a expiré. Veuillez vous reconnecter avec Sorare.',
     },
   };
 
